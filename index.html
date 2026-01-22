@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>塔罗·灵语 - 顶级视觉版</title>
+    <style>
+        body { margin: 0; background: #020205; overflow: hidden; font-family: "Palatino", serif; }
+        #container { width: 100vw; height: 100vh; }
+        
+        /* UI 层级 */
+        #ui-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+        .hud-panel { position: absolute; color: rgba(255, 215, 0, 0.8); background: rgba(0,0,0,0.5); backdrop-filter: blur(5px); padding: 20px; border: 1px solid rgba(255, 215, 0, 0.2); }
+        #history { left: 20px; top: 20px; width: 200px; max-height: 70vh; overflow-y: auto; border-radius: 4px; }
+        #hint { bottom: 30px; left: 50%; transform: translateX(-50%); font-size: 1.2rem; text-shadow: 0 0 10px gold; }
+        
+        #video-preview { position: absolute; right: 20px; bottom: 20px; width: 140px; border-radius: 8px; border: 1px solid gold; transform: scaleX(-1); opacity: 0.6; }
+        
+        /* 抽中时的文字动画 */
+        #card-title { position: absolute; top: 20%; width: 100%; text-align: center; color: gold; font-size: 3rem; letter-spacing: 10px; opacity: 0; transform: translateY(20px); transition: all 1.5s ease; pointer-events: none; text-shadow: 0 0 20px #ffaa00; }
+        #card-title.show { opacity: 1; transform: translateY(0); }
+    </style>
+</head>
+<body>
+
+<div id="container"></div>
+<div id="ui-overlay">
+    <div id="history" class="hud-panel">
+        <div style="font-weight: bold; border-bottom: 1px solid gold; margin-bottom: 10px;">抽卡历史</div>
+        <div id="log-list"></div>
+    </div>
+    <div id="card-title">THE MAGICIAN</div>
+    <div id="hint">✋ 张开手掌开始 ...</div>
+</div>
+<video id="video-preview" autoplay playsinline></video>
+
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.158.0/examples/jsm/"
+    }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+/** 配置数据 **/
+const TAROT_DB = [
+    { name: "THE FOOL", id: "ar00" }, { name: "MAGICIAN", id: "ar01" },
+    { name: "HIGH PRIESTESS", id: "ar02" }, { name: "THE EMPRESS", id: "ar03" }
+];
+
+let scene, camera, renderer, composer, card, particles;
+let isHandReady = false, isGrabbing = false, dissolveProgress = 0;
+let handX = 0, handY = 0;
+
+/** 着色器定义：高级噪声消融 **/
+const DissolveShader = {
+    uniforms: {
+        "tDiffuse": { value: null },
+        "uThreshold": { value: 0.0 },
+        "uNoiseScale": { value: 20.0 }
+    },
+    vertexShader: `
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    `,
+    fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float uThreshold;
+        uniform float uNoiseScale;
+        varying vec2 vUv;
+
+        // 经典噪声函数
+        float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+        float noise(vec2 p) {
+            vec2 i = floor(p); vec2 f = fract(p);
+            vec2 u = f*f*(3.0-2.0*f);
+            return mix(mix(hash(i + vec2(0,0)), hash(i + vec2(1,0)), u.x),
+                       mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), u.x), u.y);
+        }
+
+        void main() {
+            vec4 color = texture2D(tDiffuse, vUv);
+            float n = noise(vUv * uNoiseScale);
+            
+            if (n < uThreshold) discard;
+            
+            // 边缘燃烧发光
+            float edge = smoothstep(uThreshold, uThreshold + 0.05, n);
+            if (edge < 0.5) {
+                color.rgb += vec3(2.0, 1.0, 0.0) * (1.0 - edge);
+            }
+            gl_FragColor = color;
+        }
+    `
+};
+
+/** 初始化 **/
+async function init() {
+    // 场景基础
+    scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x020205, 0.15);
+    camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 100);
+    camera.position.z = 8;
+
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.getElementById('container').appendChild(renderer.domElement);
+
+    // 后期处理管线 (顶级辉光效果)
+    const renderScene = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+    composer = new EffectComposer(renderer);
+    composer.addPass(renderScene);
+    composer.addPass(bloomPass);
+
+    // 灯光
+    const pLight = new THREE.PointLight(0xffaa00, 2, 20);
+    pLight.position.set(2, 2, 5);
+    scene.add(pLight, new THREE.AmbientLight(0x404040, 1.5));
+
+    createCard();
+    initMediaPipe();
+    animate();
+}
+
+function createCard() {
+    const data = TAROT_DB[Math.floor(Math.random() * TAROT_DB.length)];
+    const geo = new THREE.PlaneGeometry(3, 5, 64, 64);
+    const loader = new THREE.TextureLoader();
+    
+    // 使用 ShaderMaterial 实现消融
+    const mat = new THREE.ShaderMaterial({
+        uniforms: THREE.UniformsUtils.clone(DissolveShader.uniforms),
+        vertexShader: DissolveShader.vertexShader,
+        fragmentShader: DissolveShader.fragmentShader,
+        transparent: true,
+        side: THREE.DoubleSide
+    });
+    
+    loader.load(`https://www.sacred-texts.com/tarot/pkt/img/${data.id}.jpg`, (tex) => {
+        mat.uniforms.tDiffuse.value = tex;
+    });
+
+    card = new THREE.Mesh(geo, mat);
+    card.userData = { ...data, state: 'idle' };
+    scene.add(card);
+}
+
+/** 消融触发器 **/
+function startDissolve() {
+    if (card.userData.state === 'dissolving') return;
+    card.userData.state = 'dissolving';
+    
+    // UI 反馈
+    const title = document.getElementById('card-title');
+    title.innerText = card.userData.name;
+    title.classList.add('show');
+
+    // 历史记录
+    const log = document.getElementById('log-list');
+    const entry = document.createElement('div');
+    entry.style.padding = "5px 0";
+    entry.innerText = `· ${card.userData.name}`;
+    log.prepend(entry);
+
+    // 创建粒子系统
+    createParticles();
+}
+
+function createParticles() {
+    const count = 5000;
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(count * 3);
+    const life = new Float32Array(count);
+    
+    for(let i=0; i<count; i++) {
+        pos[i*3] = (Math.random()-0.5)*3;
+        pos[i*3+1] = (Math.random()-0.5)*5;
+        pos[i*3+2] = 0;
+        life[i] = Math.random();
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('life', new THREE.BufferAttribute(life, 1));
+    
+    const mat = new THREE.PointsMaterial({
+        size: 0.04,
+        color: 0xffcc44,
+        transparent: true,
+        blending: THREE.AdditiveBlending
+    });
+    
+    particles = new THREE.Points(geo, mat);
+    scene.add(particles);
+}
+
+/** 循环动画 **/
+function animate() {
+    requestAnimationFrame(animate);
+
+    if (card && card.userData.state !== 'dissolving') {
+        // 平滑跟随手部 (Lerp 物理惯性)
+        card.position.x += (handX - card.position.x) * 0.1;
+        card.position.y += (handY - card.position.y) * 0.1;
+        card.rotation.y = Math.sin(Date.now() * 0.001) * 0.2;
+    }
+
+    if (card && card.userData.state === 'dissolving') {
+        dissolveProgress += 0.006;
+        card.material.uniforms.uThreshold.value = dissolveProgress;
+        card.position.y += 0.01; // 轻微上升
+        
+        if (particles) {
+            const p = particles.geometry.attributes.position.array;
+            for(let i=0; i<p.length/3; i++) {
+                p[i*3+1] += 0.03 * Math.random(); // 粒子上浮
+                p[i*3] += Math.sin(Date.now()*0.01 + i)*0.01;
+            }
+            particles.geometry.attributes.position.needsUpdate = true;
+            particles.material.opacity = 1 - dissolveProgress;
+        }
+
+        if (dissolveProgress >= 1.2) {
+            scene.remove(card);
+            scene.remove(particles);
+            document.getElementById('card-title').classList.remove('show');
+            dissolveProgress = 0;
+            createCard();
+        }
+    }
+
+    composer.render();
+}
+
+/** 手势接入 **/
+async function initMediaPipe() {
+    // 动态加载 MP 库脚本 (如果 HTML header 没成功加载)
+    const hands = new window.Hands({locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7 });
+    
+    hands.onResults(results => {
+        if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) return;
+        const lm = results.multiHandLandmarks[0];
+        
+        // 坐标映射
+        handX = (0.5 - lm[9].x) * 12;
+        handY = (0.5 - lm[9].y) * 8;
+        
+        // 动作判定
+        const thumbTip = lm[4], indexTip = lm[8], middleTip = lm[12], wrist = lm[0];
+        const distPinch = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+        const distFist = Math.hypot(indexTip.x - wrist.x, indexTip.y - wrist.y);
+
+        if (distFist < 0.15) {
+            startDissolve();
+            document.getElementById('hint').innerText = "灵谕已成...";
+        } else if (distPinch < 0.05) {
+            document.getElementById('hint').innerText = "🤏 正在窥视命运...";
+        } else {
+            document.getElementById('hint').innerText = "✋ 寻找感应中...";
+        }
+    });
+
+    const cam = new window.Camera(document.getElementById('video-preview'), {
+        onFrame: async () => { await hands.send({image: document.getElementById('video-preview')}); },
+        width: 640, height: 480
+    });
+    cam.start();
+}
+
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+init();
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+</body>
+</html>
